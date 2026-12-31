@@ -41,12 +41,13 @@ go run ./cmd/stockhold -addr :8080 -sweep-interval 100ms
 
 ## 领域规则（目标行为）
 
-- 库存：`available = on_hand - held`；`held >= 0`，`available >= 0`。
-- 预占状态机：`held → confirmed | released | expired`，终态不可再转移。
+- 库存：`available = on_hand - held`；`held >= 0`，`available >= 0`。`SetStock` 不得把 `on_hand` 调到低于当前 `held`，否则返回 `ErrConflict`（HTTP 409）且库存不变。
+- 预占状态机：`held → confirmed | released | expired`，终态不可再转移；对终态的 confirm/release 返回 `ErrConflict`（HTTP 409）。
 - 预占成功：`held += qty`；confirm：`held -= qty` 且 `on_hand -= qty`；release / expire：`held -= qty`。
-- TTL 过期以注入的 `clock.Clock` 判断：`!ExpiresAt.After(now)` 即过期。
-- 幂等键：同 key 同请求体返回同一预占（`created=false`）；同 key 不同 `sku`/`qty` → `ErrIdempotencyMismatch`；失败请求不占用 key。
-- 后台 sweeper：`StartSweeper(ctx, interval)` 在 ctx 取消后退出；只处理 `held` 且过期的预占，重复执行幂等。
+- TTL 过期以注入的 `clock.Clock` 判断：`!ExpiresAt.After(now)` 即过期（`now >= ExpiresAt` 即过期，边界时刻算过期）。
+- 过期但尚未被 sweep 的 `held` 预占仍可 release，按普通 release 处理（返回 `released`，HTTP 200）。
+- 幂等键：同 key 同请求体返回同一预占（`created=false`，不因预占已进入终态而改变）；同 key 不同 `sku`/`qty` → `ErrIdempotencyMismatch`（HTTP 409）；失败请求不占用 key；并发同 key 重放只创建一个预占。
+- 后台 sweeper：`StartSweeper(ctx, interval)` 在 ctx 取消后退出，`interval <= 0` 用默认间隔；只处理 `held` 且过期的预占，重复执行幂等。
 
 ## 代码结构
 

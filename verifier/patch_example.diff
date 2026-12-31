@@ -1,0 +1,207 @@
+diff --git a/internal/httpapi/server.go b/internal/httpapi/server.go
+index d84065d..46373e6 100644
+--- a/internal/httpapi/server.go
++++ b/internal/httpapi/server.go
+@@ -147,6 +147,8 @@ func statusFor(err error) int {
+ 		return http.StatusConflict
+ 	case errors.Is(err, inventory.ErrIdempotencyMismatch):
+ 		return http.StatusConflict
++	case errors.Is(err, inventory.ErrExpired):
++		return http.StatusGone
+ 	default:
+ 		return http.StatusInternalServerError
+ 	}
+diff --git a/internal/inventory/service.go b/internal/inventory/service.go
+index 64e7dd1..5620890 100644
+--- a/internal/inventory/service.go
++++ b/internal/inventory/service.go
+@@ -3,6 +3,7 @@ package inventory
+ import (
+ 	"context"
+ 	"fmt"
++	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -10,7 +11,10 @@ import (
+ )
+ 
+ // Service implements the reservation rules on top of a Store and a Clock.
++// All state transitions are serialized by mu so read-modify-write sequences
++// (stock check -> hold, hold -> confirm, sweep -> expire) are atomic.
+ type Service struct {
++	mu      sync.Mutex
+ 	store   Store
+ 	clock   clock.Clock
+ 	seq     atomic.Uint64
+@@ -28,6 +32,8 @@ func (s *Service) SetStock(sku string, onHand int) error {
+ 	if sku == "" || onHand < 0 {
+ 		return ErrInvalid
+ 	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	cur, _ := s.store.GetStock(sku)
+ 	if cur.Held > onHand {
+ 		return ErrConflict
+@@ -41,6 +47,8 @@ func (s *Service) SetStock(sku string, onHand int) error {
+ 
+ // Stock returns the current position of sku.
+ func (s *Service) Stock(sku string) (Stock, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	st, ok := s.store.GetStock(sku)
+ 	if !ok {
+ 		return Stock{}, ErrNotFound
+@@ -51,6 +59,8 @@ func (s *Service) Stock(sku string) (Stock, error) {
+ 
+ // Get returns one reservation by id.
+ func (s *Service) Get(id string) (Reservation, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	r, ok := s.store.GetReservation(id)
+ 	if !ok {
+ 		return Reservation{}, ErrNotFound
+@@ -64,14 +74,17 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput) (Reservation, bo
+ 	if err := validateReserve(in); err != nil {
+ 		return Reservation{}, false, err
+ 	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	if in.IdempotencyKey != "" {
+ 		if id, ok := s.store.GetIdempotency(in.IdempotencyKey); ok {
+ 			if r, ok2 := s.store.GetReservation(id); ok2 {
++				if r.SKU != in.SKU || r.Qty != in.Qty {
++					return Reservation{}, false, ErrIdempotencyMismatch
++				}
+ 				return r, false, nil
+ 			}
+-			return Reservation{}, false, ErrNotFound
+ 		}
+-		s.store.PutIdempotency(in.IdempotencyKey, "")
+ 	}
+ 	st, ok := s.store.GetStock(in.SKU)
+ 	if !ok {
+@@ -103,7 +116,11 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput) (Reservation, bo
+ }
+ 
+ // Confirm turns a held reservation into a sale and deducts the stock.
++// A hold whose ttl has passed can no longer be confirmed: it is expired and
++// its stock is returned once, then ErrExpired is reported.
+ func (s *Service) Confirm(ctx context.Context, id string) (Reservation, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	r, ok := s.store.GetReservation(id)
+ 	if !ok {
+ 		return Reservation{}, ErrNotFound
+@@ -111,6 +128,10 @@ func (s *Service) Confirm(ctx context.Context, id string) (Reservation, error) {
+ 	if r.Status != StatusHeld {
+ 		return Reservation{}, ErrConflict
+ 	}
++	if !r.ExpiresAt.After(s.clock.Now()) {
++		s.releaseHeld(r, StatusExpired)
++		return Reservation{}, ErrExpired
++	}
+ 	st, ok := s.store.GetStock(r.SKU)
+ 	if !ok {
+ 		return Reservation{}, ErrNotFound
+@@ -124,58 +145,79 @@ func (s *Service) Confirm(ctx context.Context, id string) (Reservation, error) {
+ 	return r, nil
+ }
+ 
+-// Release gives held stock back to the pool.
++// Release gives held stock back to the pool. Only a held reservation can be
++// released, and only once.
+ func (s *Service) Release(ctx context.Context, id string) (Reservation, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	r, ok := s.store.GetReservation(id)
+ 	if !ok {
+ 		return Reservation{}, ErrNotFound
+ 	}
+-	st, ok := s.store.GetStock(r.SKU)
+-	if !ok {
+-		return Reservation{}, ErrNotFound
++	if r.Status != StatusHeld {
++		return Reservation{}, ErrConflict
+ 	}
+-	st.Held -= r.Qty
+-	st.Available = st.OnHand - st.Held
+-	s.store.SetStock(st)
+-	r.Status = StatusReleased
+-	s.store.PutReservation(r)
+-	return r, nil
++	s.releaseHeld(r, StatusReleased)
++	got, _ := s.store.GetReservation(id)
++	return got, nil
+ }
+ 
+ // Sweep expires reservations whose ttl has passed and returns how many were expired.
++// Only held reservations are touched, so confirmed sales are never rolled back and
++// a second sweep over the same data is a no-op.
+ func (s *Service) Sweep(ctx context.Context) (int, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	now := s.clock.Now()
+ 	n := 0
+ 	for _, r := range s.store.ListReservations() {
+-		if r.ExpiresAt.After(now) {
++		if r.Status != StatusHeld || r.ExpiresAt.After(now) {
+ 			continue
+ 		}
+-		r.Status = StatusReleased
+-		s.store.PutReservation(r)
+-		st, ok := s.store.GetStock(r.SKU)
+-		if ok {
+-			st.Held -= r.Qty
+-			st.Available = st.OnHand - st.Held
+-			s.store.SetStock(st)
+-		}
++		s.releaseHeld(r, StatusExpired)
+ 		n++
+ 	}
+ 	return n, nil
+ }
+ 
++// releaseHeld returns the held quantity of r once and moves it to status.
++// The caller must hold s.mu.
++func (s *Service) releaseHeld(r Reservation, status Status) {
++	if st, ok := s.store.GetStock(r.SKU); ok {
++		st.Held -= r.Qty
++		if st.Held < 0 {
++			st.Held = 0
++		}
++		st.Available = st.OnHand - st.Held
++		s.store.SetStock(st)
++	}
++	r.Status = status
++	s.store.PutReservation(r)
++}
++
+ // StartSweeper runs Sweep every interval in the background until ctx is done.
+ func (s *Service) StartSweeper(ctx context.Context, interval time.Duration) {
++	if interval <= 0 {
++		interval = time.Second
++	}
+ 	go func() {
+ 		t := time.NewTicker(interval)
+ 		defer t.Stop()
+-		for range t.C {
+-			_, _ = s.Sweep(context.Background())
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-t.C:
++				_, _ = s.Sweep(ctx)
++			}
+ 		}
+ 	}()
+ }
+ 
+ // Metrics returns a snapshot of the service counters.
+ func (s *Service) Metrics() map[string]int {
++	s.mu.Lock()
++	defer s.mu.Unlock()
+ 	out := make(map[string]int, len(s.metrics))
+ 	for k, v := range s.metrics {
+ 		out[k] = v

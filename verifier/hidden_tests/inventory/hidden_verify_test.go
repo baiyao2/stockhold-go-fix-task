@@ -330,3 +330,241 @@ func TestHidden_StockInvariantsMixedWorkload(t *testing.T) {
 		}
 	}
 }
+
+// TestHidden_ConcurrentSameKeyCreatesOnce: concurrent retries with the same
+// idempotency key create exactly one reservation and hold the stock once.
+func TestHidden_ConcurrentSameKeyCreatesOnce(t *testing.T) {
+	svc, _ := newSvc(t)
+	mustSetStock(t, svc, "sku-a", 20)
+	const workers = 16
+	const rounds = 5
+	for round := 0; round < rounds; round++ {
+		key := "same-" + strconv.Itoa(round)
+		in := inventory.ReserveInput{SKU: "sku-a", Qty: 2, TTL: time.Minute, IdempotencyKey: key}
+		ids := make([]string, workers)
+		var createdCount atomic.Int64
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				r, created, err := svc.Reserve(context.Background(), in)
+				if err != nil {
+					t.Errorf("round %d worker %d: unexpected error %v", round, i, err)
+					return
+				}
+				ids[i] = r.ID
+				if created {
+					createdCount.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if createdCount.Load() != 1 {
+			t.Fatalf("round %d: created=%d, want exactly 1", round, createdCount.Load())
+		}
+		for i := 1; i < workers; i++ {
+			if ids[i] == "" || ids[i] != ids[0] {
+				t.Fatalf("round %d: workers got different ids: %q vs %q", round, ids[0], ids[i])
+			}
+		}
+		st, _ := svc.Stock("sku-a")
+		wantHeld := 2 * (round + 1)
+		if st.Held != wantHeld || st.Available != 20-wantHeld {
+			t.Fatalf("round %d: stock %+v, want held %d", round, st, wantHeld)
+		}
+	}
+}
+
+// TestHidden_ConcurrentTerminalTransitions: concurrent confirm/release on one
+// hold lets exactly one transition win and never corrupts the stock.
+func TestHidden_ConcurrentTerminalTransitions(t *testing.T) {
+	svc, _ := newSvc(t)
+	const rounds = 8
+	const stock = 100
+	mustSetStock(t, svc, "sku-a", stock)
+	onHand := stock
+	held := 0
+	for round := 0; round < rounds; round++ {
+		r := mustReserve(t, svc, "sku-a", 1, time.Minute, "")
+		held++
+		var wins atomic.Int64
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				var err error
+				if i%2 == 0 {
+					_, err = svc.Confirm(context.Background(), r.ID)
+				} else {
+					_, err = svc.Release(context.Background(), r.ID)
+				}
+				if err == nil {
+					wins.Add(1)
+				} else if !errors.Is(err, inventory.ErrConflict) {
+					t.Errorf("round %d op %d: want nil or ErrConflict, got %v", round, i, err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if wins.Load() != 1 {
+			t.Fatalf("round %d: %d transitions won, want exactly 1", round, wins.Load())
+		}
+		got, err := svc.Get(r.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		held--
+		if got.Status == inventory.StatusConfirmed {
+			onHand--
+		} else if got.Status != inventory.StatusReleased {
+			t.Fatalf("round %d: unexpected terminal status %q", round, got.Status)
+		}
+		st, _ := svc.Stock("sku-a")
+		if st.OnHand != onHand || st.Held != held || st.Held < 0 || st.Available != st.OnHand-st.Held {
+			t.Fatalf("round %d: bad stock %+v, want on_hand=%d held=%d", round, st, onHand, held)
+		}
+	}
+}
+
+// TestHidden_ExpiryExactBoundary: a hold is overdue at exactly ExpiresAt
+// (now == ExpiresAt) for both confirm and sweep.
+func TestHidden_ExpiryExactBoundary(t *testing.T) {
+	svc, clk := newSvc(t)
+	mustSetStock(t, svc, "sku-a", 10)
+	r1 := mustReserve(t, svc, "sku-a", 2, 10*time.Second, "")
+	r2 := mustReserve(t, svc, "sku-a", 3, 10*time.Second, "")
+	clk.Advance(10 * time.Second)
+	if _, err := svc.Confirm(context.Background(), r1.ID); !errors.Is(err, inventory.ErrExpired) {
+		t.Fatalf("confirm at exact expiry: want ErrExpired, got %v", err)
+	}
+	g1, _ := svc.Get(r1.ID)
+	if g1.Status != inventory.StatusExpired {
+		t.Fatalf("confirm at exact expiry: status %q, want expired", g1.Status)
+	}
+	n, err := svc.Sweep(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("sweep at exact expiry: n=%d err=%v, want 1", n, err)
+	}
+	g2, _ := svc.Get(r2.ID)
+	if g2.Status != inventory.StatusExpired {
+		t.Fatalf("sweep at exact expiry: status %q, want expired", g2.Status)
+	}
+	st, _ := svc.Stock("sku-a")
+	if st.OnHand != 10 || st.Held != 0 || st.Available != 10 {
+		t.Fatalf("stock after boundary expiry: %+v", st)
+	}
+}
+
+// TestHidden_UsesInjectedClockNotWallClock: expiry decisions must follow the
+// injected clock, both when the fake clock is behind and ahead of wall time.
+func TestHidden_UsesInjectedClockNotWallClock(t *testing.T) {
+	svc, clk := newSvc(t)
+	mustSetStock(t, svc, "sku-a", 5)
+	short := mustReserve(t, svc, "sku-a", 1, 10*time.Second, "")
+	clk.Advance(5 * time.Second)
+	if _, err := svc.Confirm(context.Background(), short.ID); err != nil {
+		t.Fatalf("confirm within fake-clock TTL: %v", err)
+	}
+	longA := mustReserve(t, svc, "sku-a", 1, 365*24*time.Hour, "")
+	longB := mustReserve(t, svc, "sku-a", 1, 365*24*time.Hour, "")
+	clk.Advance(400 * 24 * time.Hour)
+	if _, err := svc.Confirm(context.Background(), longA.ID); !errors.Is(err, inventory.ErrExpired) {
+		t.Fatalf("confirm past fake-clock TTL: want ErrExpired, got %v", err)
+	}
+	n, err := svc.Sweep(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("sweep past fake-clock TTL: n=%d err=%v, want 1", n, err)
+	}
+	gB, _ := svc.Get(longB.ID)
+	if gB.Status != inventory.StatusExpired {
+		t.Fatalf("sweep past fake-clock TTL: status %q, want expired", gB.Status)
+	}
+	st, _ := svc.Stock("sku-a")
+	if st.OnHand != 4 || st.Held != 0 || st.Available != 4 {
+		t.Fatalf("stock after injected-clock checks: %+v", st)
+	}
+}
+
+// TestHidden_SetStockBelowHeldConflicts: lowering on_hand under held stock is
+// rejected and leaves the stock position unchanged.
+func TestHidden_SetStockBelowHeldConflicts(t *testing.T) {
+	svc, _ := newSvc(t)
+	mustSetStock(t, svc, "sku-a", 5)
+	mustReserve(t, svc, "sku-a", 3, time.Minute, "")
+	if err := svc.SetStock("sku-a", 2); !errors.Is(err, inventory.ErrConflict) {
+		t.Fatalf("SetStock below held: want ErrConflict, got %v", err)
+	}
+	st, _ := svc.Stock("sku-a")
+	if st.OnHand != 5 || st.Held != 3 || st.Available != 2 {
+		t.Fatalf("stock changed after rejected SetStock: %+v", st)
+	}
+	if err := svc.SetStock("sku-a", 3); err != nil {
+		t.Fatalf("SetStock equal to held should succeed: %v", err)
+	}
+	st, _ = svc.Stock("sku-a")
+	if st.OnHand != 3 || st.Held != 3 || st.Available != 0 {
+		t.Fatalf("stock after SetStock equal to held: %+v", st)
+	}
+}
+
+// TestHidden_TerminalStateGuards: terminal reservations reject every further transition.
+func TestHidden_TerminalStateGuards(t *testing.T) {
+	svc, clk := newSvc(t)
+	mustSetStock(t, svc, "sku-a", 10)
+	rel := mustReserve(t, svc, "sku-a", 1, time.Minute, "")
+	if _, err := svc.Release(context.Background(), rel.ID); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if _, err := svc.Confirm(context.Background(), rel.ID); !errors.Is(err, inventory.ErrConflict) {
+		t.Fatalf("confirm released: want ErrConflict, got %v", err)
+	}
+	if _, err := svc.Release(context.Background(), rel.ID); !errors.Is(err, inventory.ErrConflict) {
+		t.Fatalf("release released: want ErrConflict, got %v", err)
+	}
+	exp := mustReserve(t, svc, "sku-a", 1, 5*time.Second, "")
+	clk.Advance(6 * time.Second)
+	if _, err := svc.Confirm(context.Background(), exp.ID); !errors.Is(err, inventory.ErrExpired) {
+		t.Fatalf("confirm overdue: want ErrExpired, got %v", err)
+	}
+	if _, err := svc.Confirm(context.Background(), exp.ID); !errors.Is(err, inventory.ErrConflict) {
+		t.Fatalf("confirm expired again: want ErrConflict, got %v", err)
+	}
+	if _, err := svc.Release(context.Background(), exp.ID); !errors.Is(err, inventory.ErrConflict) {
+		t.Fatalf("release expired: want ErrConflict, got %v", err)
+	}
+	st, _ := svc.Stock("sku-a")
+	if st.OnHand != 10 || st.Held != 0 || st.Available != 10 {
+		t.Fatalf("stock after terminal guards: %+v", st)
+	}
+}
+
+// TestHidden_ReleaseOverdueHeldAllowed: release of an overdue hold that has not
+// been swept yet still succeeds as a normal release and returns held once.
+func TestHidden_ReleaseOverdueHeldAllowed(t *testing.T) {
+	svc, clk := newSvc(t)
+	mustSetStock(t, svc, "sku-a", 5)
+	r := mustReserve(t, svc, "sku-a", 2, 10*time.Second, "")
+	clk.Advance(11 * time.Second)
+	got, err := svc.Release(context.Background(), r.ID)
+	if err != nil {
+		t.Fatalf("release overdue hold: %v", err)
+	}
+	if got.Status != inventory.StatusReleased {
+		t.Fatalf("status %q, want released", got.Status)
+	}
+	st, _ := svc.Stock("sku-a")
+	if st.Held != 0 || st.OnHand != 5 || st.Available != 5 {
+		t.Fatalf("stock after release overdue hold: %+v", st)
+	}
+	if n, _ := svc.Sweep(context.Background()); n != 0 {
+		t.Fatalf("sweep after release: n=%d, want 0", n)
+	}
+}

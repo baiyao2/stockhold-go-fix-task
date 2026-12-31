@@ -23,7 +23,7 @@
 | 订单要求 | 交付物 |
 |---|---|
 | 一道完整的「Go 微服务·缺陷修复」题：任务说明、初始 workspace、参考解、verifier 齐全 | `task/TASK.md`、`workspace/`、`solution/`、`verifier/` |
-| 环境能独立启动并稳定复现 | `workspace/` 仅标准库，`go run ./cmd/stockhold` 即可启动；`go test ./...` 离线可跑 |
-| verifier 覆盖功能与回归、含正确性检查 | `verifier/verify.py` + 16 个隐藏测试 + 9 个公开回归测试 + `-race` + `go vet` |
-| 不完整实现与规避测试不通过；不同正确实现均通过 | 见 `docs/blocking_criteria.md` 与 `docs/rubric.md` 第 4、5 节；`partial_example` 与参考解自测 |
+| 环境能独立启动并稳定复现 | `workspace/` 仅标准库，`go run ./cmd/stockhold` 即可启动；`go test ./...` 离线可跑；`verify.py` 在无 gcc 时 fail-closed |
+| verifier 由工程师独立设计复核，覆盖功能与回归、含正确性检查 | `docs/review.md`（独立复核记录）+ `verifier/verify.py` + 25 个隐藏测试 + 9 个公开回归测试 + `-race` + `go vet` + `gofmt` |
+| 不完整实现与规避测试不通过；不同正确实现均通过 | `docs/rubric.md` 第 4、5 节 + 七用例自测：`partial_example`、`cheat_examples/`、`alt_solution/`、`patch_example.diff` |
 | 附来源与授权说明 | 本文件 + `LICENSE` |

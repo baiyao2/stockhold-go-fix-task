@@ -182,3 +182,78 @@ func TestHiddenHTTP_MetricsEndpoint(t *testing.T) {
 		t.Fatalf("metrics missing reserve_total: %q", text)
 	}
 }
+
+func TestHiddenHTTP_ReleaseConfirmedConflict(t *testing.T) {
+	srv, _ := newTestServer(t)
+	doJSON(t, "POST", srv.URL+"/v1/stock", map[string]any{"sku": "sku-a", "on_hand": 5})
+	_, out := doJSON(t, "POST", srv.URL+"/v1/reservations", map[string]any{"sku": "sku-a", "qty": 2, "ttl_seconds": 60})
+	id, _ := out["id"].(string)
+	resp, _ := doJSON(t, "POST", srv.URL+"/v1/reservations/"+id+"/confirm", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("confirm status %d", resp.StatusCode)
+	}
+	resp2, _ := doJSON(t, "POST", srv.URL+"/v1/reservations/"+id+"/release", nil)
+	if resp2.StatusCode != 409 {
+		t.Fatalf("release of confirmed status %d, want 409", resp2.StatusCode)
+	}
+	_, st := doJSON(t, "GET", srv.URL+"/v1/stock/sku-a", nil)
+	if st["on_hand"] != float64(3) || st["held"] != float64(0) || st["available"] != float64(3) {
+		t.Fatalf("stock after release of confirmed: %v", st)
+	}
+}
+
+func TestHiddenHTTP_ConcurrentSameKey(t *testing.T) {
+	srv, _ := newTestServer(t)
+	doJSON(t, "POST", srv.URL+"/v1/stock", map[string]any{"sku": "sku-a", "on_hand": 20})
+	const workers = 12
+	const rounds = 3
+	for round := 0; round < rounds; round++ {
+		body := map[string]any{"sku": "sku-a", "qty": 2, "ttl_seconds": 60, "idempotency_key": fmt.Sprintf("http-same-%d", round)}
+		var wg sync.WaitGroup
+		var created atomic.Int64
+		ids := make([]string, workers)
+		statuses := make([]int, workers)
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				b, _ := json.Marshal(body)
+				resp, err := http.Post(srv.URL+"/v1/reservations", "application/json", bytes.NewReader(b))
+				if err != nil {
+					t.Errorf("round %d worker %d: %v", round, i, err)
+					return
+				}
+				defer resp.Body.Close()
+				statuses[i] = resp.StatusCode
+				var out map[string]any
+				_ = json.NewDecoder(resp.Body).Decode(&out)
+				if id, ok := out["id"].(string); ok {
+					ids[i] = id
+				}
+				if resp.StatusCode == 201 {
+					created.Add(1)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if created.Load() != 1 {
+			t.Fatalf("round %d: created %d reservations for one key, want 1 (statuses=%v)", round, created.Load(), statuses)
+		}
+		for i := 0; i < workers; i++ {
+			if statuses[i] != 201 && statuses[i] != 200 {
+				t.Fatalf("round %d worker %d status %d, want 200 or 201", round, i, statuses[i])
+			}
+			if ids[i] == "" || ids[i] != ids[0] {
+				t.Fatalf("round %d worker %d id %q differs from %q", round, i, ids[i], ids[0])
+			}
+		}
+		_, st := doJSON(t, "GET", srv.URL+"/v1/stock/sku-a", nil)
+		wantHeld := float64(2 * (round + 1))
+		if st["held"] != wantHeld || st["available"] != 20-wantHeld {
+			t.Fatalf("round %d: stock after concurrent same-key reserves: %v", round, st)
+		}
+	}
+}
