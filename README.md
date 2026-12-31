@@ -61,6 +61,12 @@ python verify.py --workspace ../workspace --submission ../solution --out result.
 - **可复现**：仅标准库，`go run ./cmd/stockhold` 即可启动；时间逻辑走注入的 `clock.Fake`，隐藏测试不依赖真实 sleep 时序（仅 goroutine 泄漏检查给了 2 秒上限）。
 - **机器可读结果**：`verify.py --out result.json` 输出 `pass / score / hidden / public / failed_tests / race_detected / vet_ok` 等字段。
 
-## 自测结果
+## 自测结果（`python verifier/verify.py --self-test`）
 
-见 `docs/verification_log.md` 与 `verifier/self_test_result.json`。
+| 用例 | 结果 | hidden | public | vet | -race | score |
+|---|---|---|---|---|---|---|
+| 初始 workspace | FAIL | 4/16 | 9/9 | ok | 检测到 DATA RACE | 25.0 |
+| 参考解 `solution/` | PASS | 16/16 | 9/9 | ok | 无 DATA RACE | 100.0 |
+| `partial_example/`（只修 release） | FAIL | 6/16 | 9/9 | ok | 检测到 DATA RACE | 37.5 |
+
+完整日志见 `docs/verification_log.md`，机器可读结果见 `verifier/self_test_result.json`。
